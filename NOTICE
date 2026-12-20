@@ -1,0 +1,13 @@
+Vitrona third-party notices
+===========================
+
+1. vulkano (reference only; no source files copied into Vitrona)
+   https://github.com/vulkano-rs/vulkano
+   Local reference checkout: reference/vulkano (commit eefd3cb50e67e8ca2fa4780aa62a6ef7f5f593f8)
+   License: MIT OR Apache-2.0 (see reference/vulkano/LICENSE-MIT and LICENSE-APACHE)
+
+2. DejaVu Sans Mono font
+   vitrona/assets/fonts/DejaVuSansMono.ttf
+   License: Bitstream Vera / DejaVu license (see vitrona/assets/fonts/DejaVuSansMono-LICENSE.txt)
+
+3. Rust crates: see Cargo.lock / crates.io metadata for each dependency's license.

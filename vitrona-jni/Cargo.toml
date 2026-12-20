@@ -1,0 +1,15 @@
+[package]
+name = "vitrona-jni"
+description = "JNI bridge for embedding Vitrona in JVM applications (e.g. Minecraft mods)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "vitrona_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vitrona = { path = "../vitrona" }
+jni.workspace = true

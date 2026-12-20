@@ -1,0 +1,57 @@
+#version 450
+
+// Converts the grass visibility counters into the two indexed-indirect draw commands:
+//   main region   : vertexOffset = 0
+//   shadow region : vertexOffset = max_blades * 10
+// The shared grass index buffer contains 24 indices (8 triangles, 4 segments) per blade slot.
+
+layout(local_size_x = 1) in;
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 2) readonly buffer Counters {
+    uint main_count;
+    uint shadow_count;
+} counters;
+
+layout(std430, set = 0, binding = 3) writeonly buffer MainGrassCommand {
+    DrawCmd cmd;
+} main_cmd;
+
+layout(std430, set = 0, binding = 4) writeonly buffer ShadowGrassCommand {
+    DrawCmd cmd;
+} shadow_cmd;
+
+layout(push_constant) uniform Push {
+    uvec4 info;   // x: blade count, y: max blades
+    vec4 params;
+    vec4 style;   // x: stylized art style (unused here)
+} pc;
+
+void main() {
+    uint max_blades = pc.info.y;
+    uint main_visible = min(counters.main_count, max_blades);
+    uint shadow_visible = min(counters.shadow_count, max_blades);
+
+    DrawCmd a;
+    a.indexCount = main_visible * 24u;
+    a.instanceCount = main_visible > 0u ? 1u : 0u;
+    a.firstIndex = 0u;
+    a.vertexOffset = 0;
+    a.firstInstance = 0u;
+    main_cmd.cmd = a;
+
+    DrawCmd b;
+    b.indexCount = shadow_visible * 24u;
+    b.instanceCount = shadow_visible > 0u ? 1u : 0u;
+    b.firstIndex = 0u;
+    b.vertexOffset = int(max_blades * 10u);
+    b.firstInstance = 0u;
+    shadow_cmd.cmd = b;
+}

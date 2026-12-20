@@ -1,0 +1,448 @@
+#version 450
+
+// Procedural GPU grass generation, wind animation and frustum culling.
+//
+// Each invocation generates one blade (4 segments, 10 vertices) with a natural arching profile,
+// tapered/twisted ribbon shape, root ambient occlusion, varied species (lush, olive, fresh, dry
+// straw) and occasional golden seed heads. Blades are appended to a camera-visible region and/or a
+// shadow-visible region of the output vertex buffer via atomic counters.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform SceneUbo {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 light_view_proj;
+    vec4 camera_pos_time;
+    vec4 sun_dir_intensity;
+    vec4 sun_color;
+    vec4 ambient;
+    vec4 fog_color_density;
+    vec4 post_params;
+    vec4 sky_horizon_color;
+    vec4 sky_mid_color;
+    vec4 sky_zenith_color;
+} scene;
+
+// Flat float array: 12 floats per vertex (pos3, normal3, uv2, colour4) = 48 bytes, matching the
+// tightly packed Vertex3D layout used by the vertex input.
+layout(std430, set = 0, binding = 1) writeonly buffer GrassVertices {
+    float verts[];
+} out_verts;
+
+layout(std430, set = 0, binding = 2) buffer Counters {
+    uint main_count;
+    uint shadow_count;
+} counters;
+
+layout(push_constant) uniform Push {
+    uvec4 info;   // x: blade count, y: max blades (capacity per region)
+    vec4 params;  // x: scatter radius, y: wind strength, z: time, w: unused
+    vec4 style;   // x: >0.5 selects the bright stylized "wilds" palette/shape
+} pc;
+
+const uint SEGMENTS = 4u;
+const float TAU = 6.28318530718;
+
+// ---------------------------------------------------------------------------------------------
+// Noise helpers (must match demo/src/grass.rs so blades sit on the terrain surface)
+// ---------------------------------------------------------------------------------------------
+
+float hash_u32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return float(x & 0x00ffffffu) / 16777215.0;
+}
+
+float hash2(int x, int y, int seed) {
+    uint h = uint(x) * 374761393u ^ uint(y) * 668265263u ^ uint(seed) * 2246822519u;
+    return hash_u32(h);
+}
+
+float value_noise(vec2 p, int seed) {
+    int xi = int(floor(p.x));
+    int yi = int(floor(p.y));
+    float fx = p.x - float(xi);
+    float fy = p.y - float(yi);
+    float ux = fx * fx * (3.0 - 2.0 * fx);
+    float uy = fy * fy * (3.0 - 2.0 * fy);
+    float a = hash2(xi, yi, seed);
+    float b = hash2(xi + 1, yi, seed);
+    float c = hash2(xi, yi + 1, seed);
+    float d = hash2(xi + 1, yi + 1, seed);
+    float top = a + (b - a) * ux;
+    float bottom = c + (d - c) * ux;
+    return top + (bottom - top) * uy;
+}
+
+float fbm(vec2 p, int seed) {
+    float sum = 0.0;
+    float amplitude = 0.5;
+    float frequency = 1.0;
+    float total = 0.0;
+    for (int octave = 0; octave < 3; octave++) {
+        sum += amplitude * value_noise(p * frequency, seed + octave * 31);
+        total += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2.03;
+    }
+    return sum / total;
+}
+
+float terrain_height(vec2 p) {
+    float rolling = 0.65 * sin(p.x * 0.16) * cos(p.y * 0.13)
+                  + 0.32 * sin(p.x * 0.31 + 1.3) * cos(p.y * 0.27 - 0.7);
+    float bumps = 0.10 * sin(p.x * 0.72 - p.y * 0.55) + 0.06 * cos(p.x * 1.15 + p.y * 0.93);
+    float detail = (fbm(p * 0.9, 91) - 0.5) * 0.22;
+    return rolling + bumps + detail;
+}
+
+uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rnd(inout uint state) {
+    state = pcg(state);
+    return float(state & 0x00ffffffu) / 16777216.0;
+}
+
+vec4 row(mat4 m, int i) {
+    return vec4(m[0][i], m[1][i], m[2][i], m[3][i]);
+}
+
+bool sphere_in_frustum(vec3 center, float radius, mat4 vp) {
+    vec4 r0 = row(vp, 0);
+    vec4 r1 = row(vp, 1);
+    vec4 r2 = row(vp, 2);
+    vec4 r3 = row(vp, 3);
+    vec4 planes[6] = vec4[6](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2);
+    for (int i = 0; i < 6; i++) {
+        vec4 p = planes[i];
+        float len = length(p.xyz);
+        if (len > 0.0) {
+            p /= len;
+        }
+        if (dot(p.xyz, center) + p.w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.info.x) {
+        return;
+    }
+    uint max_blades = pc.info.y;
+    float scatter_radius = pc.params.x;
+    float wind = pc.params.y;
+    float time = pc.params.z;
+    bool stylized = pc.style.x > 0.5;
+
+    // ---------------------------------------------------------------------------------------
+    // Tuft (clump) level: 5 blades share a root centre, a species, a height range and fan out.
+    // All threads of a tuft draw the same random sequence from the tuft seed, so the density
+    // rejection (which returns early) is consistent across the whole tuft.
+    // ---------------------------------------------------------------------------------------
+    const uint BLADES_PER_TUFT = 5u;
+    uint tuft_id = idx / BLADES_PER_TUFT;
+    uint local_id = idx % BLADES_PER_TUFT;
+
+    uint tstate = tuft_id * 747796405u + 17u;
+    float t_u_radius = rnd(tstate);
+    float t_u_angle = rnd(tstate);
+    float t_u_density = rnd(tstate);
+    float t_u_height = rnd(tstate);
+    float t_u_yaw = rnd(tstate);
+    float t_u_lean = rnd(tstate);
+    float t_u_droop = rnd(tstate);
+    float t_u_species = rnd(tstate);
+    float t_u_seed = rnd(tstate);
+    float t_u_spread = rnd(tstate);
+
+    // Radial CDF F(r) = (r / R)^1.45: denser close to the centre, wider coverage further out.
+    float radius = pow(t_u_radius, 1.0 / 1.45) * scatter_radius;
+    float angle = t_u_angle * TAU;
+    float tx = radius * cos(angle);
+    float tz = radius * sin(angle);
+
+    // Natural patchiness: sparse bare/soil spots where the density mask is low.
+    float density_patch = fbm(vec2(tx * 0.085 + 11.0, tz * 0.085 - 4.0), 131);
+    float density = smoothstep(0.28, 0.62, density_patch);
+    float keep_min = stylized ? 0.55 : 0.30;
+    if (t_u_density > keep_min + (1.0 - keep_min) * density) {
+        return;
+    }
+
+    float clump = smoothstep(0.35, 0.78, fbm(vec2(tx * 0.35 + 5.0, tz * 0.35), 77));
+    float tuft_height = (0.20 + t_u_height * 0.32) * (0.56 + clump * 0.80);
+    float tuft_yaw = t_u_yaw * TAU;
+    float tuft_lean = 0.08 + pow(t_u_lean, 1.3) * 0.58;
+    float tuft_droop = t_u_droop * 0.34;
+    bool tuft_seed = t_u_seed > (stylized ? 0.975 : 0.95);
+    float tuft_spread = t_u_spread * TAU;
+
+    // ---------------------------------------------------------------------------------------
+    // Blade level.
+    // ---------------------------------------------------------------------------------------
+    uint state = idx * 747796405u + 2891336453u;
+    float off_r = 0.018 + rnd(state) * 0.060;
+    float off_ang = tuft_spread
+        + float(local_id) * (TAU / float(BLADES_PER_TUFT))
+        + (rnd(state) - 0.5) * 0.65;
+    float bx = tx + cos(off_ang) * off_r;
+    float bz = tz + sin(off_ang) * off_r;
+    float ground = terrain_height(vec2(bx, bz));
+
+    // One tall golden seed head per selected tuft (local blade 1).
+    bool seedhead = tuft_seed && (local_id == 1u);
+    float height_scale = 0.72 + rnd(state) * 0.52;
+    float width_scale = 0.80 + rnd(state) * 0.45;
+    float height;
+    float width;
+    if (seedhead) {
+        height = (0.52 + rnd(state) * 0.30) * (0.85 + clump * 0.30);
+        width = (stylized ? 0.010 : 0.007) + rnd(state) * 0.004;
+    } else {
+        height = tuft_height * height_scale * (stylized ? 1.18 : 1.0);
+        width = (0.027 + rnd(state) * 0.030) * width_scale * (stylized ? 1.34 : 1.0);
+    }
+
+    // Blades fan outward from the tuft centre; outer blades lean more.
+    float yaw = seedhead ? (tuft_yaw + (rnd(state) - 0.5) * 1.2)
+                         : (off_ang + (rnd(state) - 0.5) * 0.85);
+    vec3 facing = vec3(cos(yaw), 0.0, sin(yaw));
+    vec3 side = vec3(-sin(yaw), 0.0, cos(yaw));
+    float lean;
+    if (seedhead) {
+        lean = 0.08 + rnd(state) * 0.30;
+    } else {
+        lean = tuft_lean * (0.70 + rnd(state) * 0.60) + off_r * 5.0;
+    }
+    float droop = tuft_droop * (0.55 + rnd(state) * 0.90) + rnd(state) * 0.08;
+    float curl = (rnd(state) - 0.5) * 0.60;
+    float twist = (rnd(state) - 0.5) * 1.60;
+    float blade_phase = rnd(state) * 0.9;
+
+    // 82% of the blades inherit the tuft species; the rest add variety.
+    float species = (rnd(state) < 0.82) ? t_u_species : rnd(state);
+    float variation = 0.80 + rnd(state) * 0.38;
+    bool tip_brown = rnd(state) < 0.16;
+    vec3 blade_normal = normalize(
+        vec3(0.0, 0.70, 0.0) + facing * 0.46 + side * ((rnd(state) - 0.5) * 0.55)
+    );
+
+    vec3 root;
+    vec3 mid;
+    vec3 tip;
+    if (stylized) {
+        if (seedhead) {
+            root = vec3(0.10, 0.11, 0.03) * variation;
+            mid = vec3(0.32, 0.28, 0.08) * variation;
+            tip = vec3(0.72 + 0.10 * rnd(state), 0.52, 0.14) * variation;
+        } else if (species < 0.34) {
+            // Vivid meadow green.
+            root = vec3(0.050, 0.135, 0.026) * variation;
+            mid = vec3(0.165, 0.375, 0.060) * variation;
+            tip = vec3(0.430, 0.700, 0.115) * variation;
+        } else if (species < 0.80) {
+            // Sunny lime / yellow-green.
+            root = vec3(0.075, 0.150, 0.026) * variation;
+            mid = vec3(0.255, 0.430, 0.065) * variation;
+            tip = vec3(0.600, 0.820, 0.135) * variation;
+        } else if (species < 0.94) {
+            // Deep emerald / teal.
+            root = vec3(0.032, 0.110, 0.045) * variation;
+            mid = vec3(0.075, 0.280, 0.120) * variation;
+            tip = vec3(0.180, 0.550, 0.225) * variation;
+        } else {
+            // Warm golden dry-grass accents.
+            root = vec3(0.085, 0.085, 0.025) * variation;
+            mid = vec3(0.300, 0.270, 0.065) * variation;
+            tip = vec3(0.720, 0.600, 0.160) * variation;
+        }
+    } else if (seedhead) {
+        root = vec3(0.045, 0.052, 0.022) * variation;
+        mid = vec3(0.110, 0.100, 0.045) * variation;
+        tip = vec3(0.23 + 0.06 * rnd(state), 0.185, 0.080) * variation;
+    } else if (species < 0.06) {
+        // Anthocyanin-rich: reddish-brown mature blades.
+        root = vec3(0.050, 0.026, 0.018) * variation;
+        mid = vec3(0.090, 0.055, 0.034) * variation;
+        tip = vec3(0.180, 0.115, 0.062) * variation;
+    } else if (species < 0.16) {
+        // Dry straw.
+        root = vec3(0.060, 0.052, 0.022) * variation;
+        mid = vec3(0.170, 0.140, 0.060) * variation;
+        tip = vec3(0.300, 0.245, 0.100) * variation;
+    } else if (species < 0.36) {
+        // Olive / mature.
+        root = vec3(0.016, 0.030, 0.010) * variation;
+        mid = vec3(0.040, 0.070, 0.020) * variation;
+        tip = vec3(0.090, 0.140, 0.040) * variation;
+    } else if (species < 0.56) {
+        // Fresh yellow-green.
+        root = vec3(0.024, 0.044, 0.012) * variation;
+        mid = vec3(0.075, 0.125, 0.030) * variation;
+        tip = vec3(0.180, 0.250, 0.055) * variation;
+    } else {
+        // Lush green.
+        root = vec3(0.015, 0.033, 0.010) * variation;
+        mid = vec3(0.044, 0.094, 0.022) * variation;
+        tip = vec3(0.105, 0.175, 0.038) * variation;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Wind: travelling gusts along a global wind direction + secondary swell + tip flutter.
+    // ---------------------------------------------------------------------------------------
+    vec2 wind_dir = vec2(0.86, 0.38);
+    float along = bx * wind_dir.x + bz * wind_dir.y;
+    float phase = along * 0.42 + bx * 0.13 + bz * 0.07 + blade_phase;
+    float gust = 0.5 + 0.5 * sin(
+        time * 0.75 - along * 0.16 + 1.7 * sin(bz * 0.05) + 0.5 * sin(bx * 0.11)
+    );
+    float gust2 = 0.5 + 0.5 * sin(time * 0.31 + bx * 0.08 + bz * 0.06 + 1.1);
+    float gust_amt = 0.35 + 0.65 * gust * (0.55 + 0.45 * gust2);
+    float flutter = sin(time * 6.5 + phase * 2.7 + bx * 1.3) * 0.12;
+    float sway = sin(time * 2.0 + phase) * 0.55
+               + sin(time * 3.6 + phase * 1.9 + bx) * 0.33
+               + flutter;
+    float sway_perp = cos(time * 1.6 + phase * 0.8) * 0.38;
+    vec2 wind_vec = (wind_dir * sway + vec2(-wind_dir.y, wind_dir.x) * sway_perp) * gust_amt;
+
+    vec3 base_position = vec3(bx, ground - 0.02, bz);
+
+    // 10 vertices * 12 floats.
+    float blade[120];
+    for (uint k = 0u; k <= SEGMENTS; k++) {
+        float t = float(k) / float(SEGMENTS);
+        float t2 = t * t;
+        float t3 = t2 * t;
+
+        // Natural arching: mostly upright near the base, bowing outward and drooping at the tip.
+        float arch = lean * t2 * (0.55 + 0.45 * t) + droop * t3;
+        float vertical = t - (0.26 * lean * lean + 0.42 * droop) * t3;
+        vec3 center = base_position
+            + vec3(0.0, height * vertical, 0.0)
+            + facing * (height * arch)
+            + side * (height * curl * t3 * 0.28);
+
+        float bend = pow(t, 1.8) * wind * (0.6 + 0.4 * height / 0.5);
+        center.x += wind_vec.x * bend;
+        center.z += wind_vec.y * bend;
+        center.y -= abs(sway) * gust_amt * bend * 0.12;
+
+        float half_width;
+        if (seedhead) {
+            float stem = width * 0.5;
+            if (t < 0.50) {
+                half_width = stem * (0.85 + 0.15 * t);
+            } else if (t < 0.75) {
+                half_width = mix(stem, width * 1.75, smoothstep(0.50, 0.75, t));
+            } else {
+                half_width = mix(width * 1.75, width * 0.14, smoothstep(0.75, 1.0, t));
+            }
+        } else {
+            // Lanceolate blade profile: narrow base, widest around 28% height, sharp tip.
+            float profile;
+            if (t < 0.28) {
+                profile = mix(0.45, 1.0, smoothstep(0.0, 0.28, t));
+            } else {
+                profile = mix(1.0, 0.025, pow((t - 0.28) / 0.72, 0.85));
+            }
+            half_width = width * 0.5 * profile;
+        }
+
+        // Twist the ribbon around its own axis so highlights travel along the blade.
+        float tw = twist * t;
+        vec3 side_t = side * cos(tw) + facing * sin(tw);
+
+        // View-space thickening (Ghost of Tsushima / GodotGrass trick): blades seen edge-on are
+        // stretched horizontally so the field never looks thin when blades face the camera.
+        vec3 to_camera = normalize(scene.camera_pos_time.xyz - center);
+        float edge_on = abs(dot(side_t, to_camera));
+        float widen = min(2.30, inversesqrt(max(0.19, 1.0 - edge_on * edge_on)));
+        half_width *= seedhead ? mix(1.0, widen, 0.35) : widen;
+
+        vec3 left = center - side_t * half_width;
+        vec3 right = center + side_t * half_width;
+
+        // Rounded normals across the blade width fake a cylindrical cross-section.
+        vec3 n_left = normalize(blade_normal + side_t * 0.26);
+        vec3 n_right = normalize(blade_normal - side_t * 0.26);
+
+        vec3 c;
+        if (seedhead) {
+            c = (t < 0.5)
+                ? mix(root, mid, smoothstep(0.0, 0.5, t))
+                : mix(mid, tip, smoothstep(0.5, 1.0, t));
+        } else {
+            c = (t < 0.45)
+                ? mix(root, mid, smoothstep(0.0, 0.45, t))
+                : mix(mid, tip, smoothstep(0.45, 1.0, t));
+            if (!stylized && tip_brown && t > 0.72) {
+                float b = smoothstep(0.72, 1.0, t);
+                c = mix(c, vec3(0.19, 0.13, 0.055) * variation, b * 0.75);
+            }
+            // Root ambient occlusion: dark thatch near the soil (softer in the stylized style).
+            float ao_strength = stylized ? 0.24 : 0.58;
+            c *= (1.0 - ao_strength) + ao_strength * smoothstep(0.0, stylized ? 0.32 : 0.24, t);
+        }
+
+        uint b0 = (k * 2u) * 12u;
+        blade[b0 + 0u] = left.x;
+        blade[b0 + 1u] = left.y;
+        blade[b0 + 2u] = left.z;
+        blade[b0 + 3u] = n_left.x;
+        blade[b0 + 4u] = n_left.y;
+        blade[b0 + 5u] = n_left.z;
+        blade[b0 + 6u] = 0.0;
+        blade[b0 + 7u] = t;
+        blade[b0 + 8u] = c.r;
+        blade[b0 + 9u] = c.g;
+        blade[b0 + 10u] = c.b;
+        blade[b0 + 11u] = 1.0;
+
+        uint b1 = (k * 2u + 1u) * 12u;
+        blade[b1 + 0u] = right.x;
+        blade[b1 + 1u] = right.y;
+        blade[b1 + 2u] = right.z;
+        blade[b1 + 3u] = n_right.x;
+        blade[b1 + 4u] = n_right.y;
+        blade[b1 + 5u] = n_right.z;
+        blade[b1 + 6u] = 1.0;
+        blade[b1 + 7u] = t;
+        blade[b1 + 8u] = c.r;
+        blade[b1 + 9u] = c.g;
+        blade[b1 + 10u] = c.b;
+        blade[b1 + 11u] = 1.0;
+    }
+
+    vec3 sphere_center = vec3(bx, ground + height * 0.5, bz);
+    float sphere_radius = height * 0.8 + 0.16;
+
+    if (sphere_in_frustum(sphere_center, sphere_radius, scene.view_proj)) {
+        uint slot = atomicAdd(counters.main_count, 1u);
+        if (slot < max_blades) {
+            uint base = slot * 120u;
+            for (uint i = 0u; i < 120u; i++) {
+                out_verts.verts[base + i] = blade[i];
+            }
+        }
+    }
+    if (sphere_in_frustum(sphere_center, sphere_radius, scene.light_view_proj)) {
+        uint slot = atomicAdd(counters.shadow_count, 1u);
+        if (slot < max_blades) {
+            uint base = (max_blades + slot) * 120u;
+            for (uint i = 0u; i < 120u; i++) {
+                out_verts.verts[base + i] = blade[i];
+            }
+        }
+    }
+}

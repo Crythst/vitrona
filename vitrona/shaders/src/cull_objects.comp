@@ -1,0 +1,110 @@
+#version 450
+
+// GPU-driven object culling: one thread per GpuObject writes its indirect draw command for the
+// main camera and for the shadow pass (instanceCount = 1 when visible, 0 otherwise).
+
+layout(local_size_x = 64) in;
+
+struct GpuObject {
+    mat4 model;
+    vec4 tint;
+    vec4 params;
+    vec4 extra;
+    vec4 bounds;
+    uvec4 draw;
+};
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform SceneUbo {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 light_view_proj;
+    vec4 camera_pos_time;
+    vec4 sun_dir_intensity;
+    vec4 sun_color;
+    vec4 ambient;
+    vec4 fog_color_density;
+    vec4 post_params;
+    vec4 sky_horizon_color;
+    vec4 sky_mid_color;
+    vec4 sky_zenith_color;
+} scene;
+
+layout(std430, set = 0, binding = 1) readonly buffer Objects {
+    GpuObject objects[];
+} obj_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer MainCommands {
+    DrawCmd cmds[];
+} main_cmds;
+
+layout(std430, set = 0, binding = 3) writeonly buffer ShadowCommands {
+    DrawCmd cmds[];
+} shadow_cmds;
+
+layout(push_constant) uniform Push {
+    uint object_count;
+} pc;
+
+vec4 row(mat4 m, int i) {
+    return vec4(m[0][i], m[1][i], m[2][i], m[3][i]);
+}
+
+bool sphere_in_frustum(vec3 center, float radius, mat4 vp) {
+    vec4 r0 = row(vp, 0);
+    vec4 r1 = row(vp, 1);
+    vec4 r2 = row(vp, 2);
+    vec4 r3 = row(vp, 3);
+    vec4 planes[6] = vec4[6](
+        r3 + r0, // left
+        r3 - r0, // right
+        r3 + r1, // bottom
+        r3 - r1, // top
+        r2,      // near (depth >= 0)
+        r3 - r2  // far  (depth <= 1)
+    );
+    for (int i = 0; i < 6; i++) {
+        vec4 p = planes[i];
+        float len = length(p.xyz);
+        if (len > 0.0) {
+            p /= len;
+        }
+        if (dot(p.xyz, center) + p.w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.object_count) {
+        return;
+    }
+    GpuObject obj = obj_buf.objects[idx];
+    uint flags = obj.draw.w;
+    vec3 center = obj.bounds.xyz;
+    float radius = obj.bounds.w;
+
+    bool main_visible = sphere_in_frustum(center, radius, scene.view_proj);
+    bool shadow_visible = ((flags & 1u) != 0u) && sphere_in_frustum(center, radius, scene.light_view_proj);
+
+    DrawCmd main_cmd;
+    main_cmd.indexCount = obj.draw.x;
+    main_cmd.instanceCount = main_visible ? 1u : 0u;
+    main_cmd.firstIndex = obj.draw.y;
+    main_cmd.vertexOffset = int(obj.draw.z);
+    main_cmd.firstInstance = idx;
+    main_cmds.cmds[idx] = main_cmd;
+
+    DrawCmd shadow_cmd = main_cmd;
+    shadow_cmd.instanceCount = shadow_visible ? 1u : 0u;
+    shadow_cmds.cmds[idx] = shadow_cmd;
+}
